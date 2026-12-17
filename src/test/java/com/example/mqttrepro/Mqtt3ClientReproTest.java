@@ -10,15 +10,18 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.hivemq.client.mqtt.MqttClientState;
+import com.hivemq.client.mqtt.MqttGlobalPublishFilter;
 import com.hivemq.client.mqtt.datatypes.MqttQos;
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient;
 import com.hivemq.client.mqtt.mqtt3.Mqtt3BlockingClient;
 import com.hivemq.client.mqtt.mqtt3.Mqtt3Client;
 import com.hivemq.client.mqtt.mqtt3.Mqtt3ClientConfig;
+import com.hivemq.client.mqtt.mqtt3.Mqtt3RxClient;
 import com.hivemq.client.mqtt.mqtt3.message.connect.Mqtt3Connect;
 import com.hivemq.client.mqtt.mqtt3.message.subscribe.Mqtt3Subscribe;
 import com.hivemq.client.mqtt.mqtt3.message.subscribe.suback.Mqtt3SubAck;
 import com.hivemq.client.mqtt.mqtt3.message.unsubscribe.Mqtt3Unsubscribe;
+import io.reactivex.Flowable;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -47,8 +50,9 @@ import org.springframework.integration.mqtt.client.core.Mqtt3ClientManager;
 import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenChannelAdapter;
 
 /**
- * Each test uses the stock spring-integration-mqtt-client 7.2.0 classes against an embedded Artemis MQTT broker
- * and asserts the behaviour we expected (and had with the Paho based module). All five fail with 7.2.0.
+ * Each test uses the stock spring-integration-mqtt-client classes against an embedded Artemis MQTT broker
+ * and asserts the behaviour we expected (and had with the Paho based module). All five fail with 7.2.0;
+ * with 7.2.1 only the two client manager tests (3 and 4) still fail.
  */
 class Mqtt3ClientReproTest {
 
@@ -84,7 +88,8 @@ class Mqtt3ClientReproTest {
     fixture.awaitSubscribed();
 
     fixture.adapter.stop();
-    await().atMost(TIMEOUT).until(() -> !fixture.adapter.subscribed());
+    // 7.2.0 unsubscribes asynchronously; 7.2.1 keeps the subscription, so there is no state change to wait for.
+    Thread.sleep(500);
     publish("published-while-stopped");
     fixture.adapter.start();
 
@@ -99,10 +104,14 @@ class Mqtt3ClientReproTest {
   void quickRestartAfterStopSubscribesAgain() {
     Mqtt3Client client = mock(Mqtt3Client.class);
     Mqtt3AsyncClient async = mock(Mqtt3AsyncClient.class);
+    Mqtt3RxClient rx = mock(Mqtt3RxClient.class);
     ClientManager<Mqtt3Client> manager = mock(ClientManager.class);
     when(manager.getClient()).thenReturn(client);
     when(client.getState()).thenReturn(MqttClientState.CONNECTED);
     when(client.toAsync()).thenReturn(async);
+    // Since 7.2.1 the adapter subscribes to the remaining publishes in onInit().
+    when(client.toRx()).thenReturn(rx);
+    when(rx.publishes(any(MqttGlobalPublishFilter.class), anyBoolean())).thenReturn(Flowable.never());
     when(async.subscribe(any(Mqtt3Subscribe.class), any(Consumer.class), anyBoolean()))
         .thenReturn(CompletableFuture.completedFuture(mock(Mqtt3SubAck.class)));
     CompletableFuture<Void> unsubAck = new CompletableFuture<>();

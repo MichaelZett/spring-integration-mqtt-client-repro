@@ -1,14 +1,26 @@
-# spring-integration-mqtt-client 7.2.0: reproducer
+# spring-integration-mqtt-client 7.2.x: reproducer
 
 Minimal tests for issues we hit when migrating an MQTT 3.1.1 application from `spring-integration-mqtt` (Paho)
 to the new `spring-integration-mqtt-client` module (HiveMQ client 1.4.2, Spring Boot 4.2.0).
 
 All tests use the stock `Mqtt3ClientManager` / `Mqtt3MessageDrivenChannelAdapter` and an embedded
-Apache Artemis broker with the MQTT acceptor. Each test asserts the expected behaviour, so with 7.2.0 all five fail.
+Apache Artemis broker with the MQTT acceptor. Each test asserts the expected behaviour, so a failing test shows an
+open issue. Reported as [GH-11980](https://github.com/spring-projects/spring-integration/issues/11980).
 
 ```
-mvn test
+mvn test                                        # 7.2.1
+mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 ```
+
+| # | Test | 7.2.0 | 7.2.1 | Fixed by |
+|---|---|---|---|---|
+| 1 | `stopKeepsSubscriptionOfPersistentSession` | fails | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
+| 2 | `quickRestartAfterStopSubscribesAgain` | fails | passes | [#11732](https://github.com/spring-projects/spring-integration/pull/11732) |
+| 3 | `startDoesNotBlockWhileBrokerIsUnavailable` | fails | fails | |
+| 4 | `closingContextEndsAutomaticReconnect` | fails | fails | |
+| 5 | `persistentSessionDeliversMessagesQueuedWhileOffline` | fails | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
+
+Details (1, 2 and 5 describe the behaviour of 7.2.0):
 
 1. `stopKeepsSubscriptionOfPersistentSession`: with `cleanSession(false)`, `doStop()` always unsubscribes, so
    QoS 1 messages published while the adapter is stopped are lost. The Paho adapter keeps the subscription
