@@ -1,0 +1,271 @@
+package com.example.mqttrepro;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.hivemq.client.mqtt.MqttClientState;
+import com.hivemq.client.mqtt.datatypes.MqttQos;
+import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient;
+import com.hivemq.client.mqtt.mqtt3.Mqtt3BlockingClient;
+import com.hivemq.client.mqtt.mqtt3.Mqtt3Client;
+import com.hivemq.client.mqtt.mqtt3.Mqtt3ClientConfig;
+import com.hivemq.client.mqtt.mqtt3.message.connect.Mqtt3Connect;
+import com.hivemq.client.mqtt.mqtt3.message.subscribe.Mqtt3Subscribe;
+import com.hivemq.client.mqtt.mqtt3.message.subscribe.suback.Mqtt3SubAck;
+import com.hivemq.client.mqtt.mqtt3.message.unsubscribe.Mqtt3Unsubscribe;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
+import org.apache.activemq.artemis.core.config.impl.ConfigurationImpl;
+import org.apache.activemq.artemis.core.server.embedded.EmbeddedActiveMQ;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.integration.channel.QueueChannel;
+import org.springframework.integration.config.EnableIntegration;
+import org.springframework.integration.mqtt.client.core.ClientManager;
+import org.springframework.integration.mqtt.client.core.Mqtt3ClientManager;
+import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenChannelAdapter;
+
+/**
+ * Each test uses the stock spring-integration-mqtt-client 7.2.0 classes against an embedded Artemis MQTT broker
+ * and asserts the behaviour we expected (and had with the Paho based module). All five fail with 7.2.0.
+ */
+class Mqtt3ClientReproTest {
+
+  private static final String TOPIC = "repro/in";
+  private static final Duration TIMEOUT = Duration.ofSeconds(10);
+
+  @TempDir
+  Path directory;
+
+  private final List<AutoCloseable> resources = new ArrayList<>();
+  private EmbeddedActiveMQ broker;
+  private int port;
+
+  @AfterEach
+  void tearDown() throws Exception {
+    for (AutoCloseable resource : resources.reversed()) {
+      try {
+        resource.close();
+      } catch (Exception ignored) {
+        // best effort cleanup
+      }
+    }
+    if (broker != null) {
+      broker.stop();
+    }
+  }
+
+  /** 1. With cleanSession=false, stop() should keep the broker subscription (Paho: consumerCloseAction). */
+  @Test
+  void stopKeepsSubscriptionOfPersistentSession() throws Exception {
+    startBroker();
+    Fixture fixture = fixture("repro-1", false);
+    fixture.awaitSubscribed();
+
+    fixture.adapter.stop();
+    await().atMost(TIMEOUT).until(() -> !fixture.adapter.subscribed());
+    publish("published-while-stopped");
+    fixture.adapter.start();
+
+    assertThat(fixture.output.receive(TIMEOUT.toMillis()))
+        .as("QoS 1 message published while the adapter was stopped (persistent session)")
+        .isNotNull();
+  }
+
+  /** 2. stop() then start() before the UNSUBACK arrives leaves the adapter running without a subscription. */
+  @Test
+  @SuppressWarnings("unchecked")
+  void quickRestartAfterStopSubscribesAgain() {
+    Mqtt3Client client = mock(Mqtt3Client.class);
+    Mqtt3AsyncClient async = mock(Mqtt3AsyncClient.class);
+    ClientManager<Mqtt3Client> manager = mock(ClientManager.class);
+    when(manager.getClient()).thenReturn(client);
+    when(client.getState()).thenReturn(MqttClientState.CONNECTED);
+    when(client.toAsync()).thenReturn(async);
+    when(async.subscribe(any(Mqtt3Subscribe.class), any(Consumer.class), anyBoolean()))
+        .thenReturn(CompletableFuture.completedFuture(mock(Mqtt3SubAck.class)));
+    CompletableFuture<Void> unsubAck = new CompletableFuture<>();
+    when(async.unsubscribe(any(Mqtt3Unsubscribe.class))).thenReturn(unsubAck);
+    ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
+    adapter.setAutoStartup(false);
+    adapter.setOutputChannel(new QueueChannel());
+    context(adapter);
+
+    adapter.start();
+    adapter.stop();
+    adapter.start();
+    unsubAck.complete(null);
+
+    assertThat(adapter.isRunning()).isTrue();
+    assertThat(adapter.subscribed()).as("running adapter has a subscription").isTrue();
+    verify(async, times(2)).subscribe(any(Mqtt3Subscribe.class), any(Consumer.class), anyBoolean());
+  }
+
+  /** 3. start() connects with toBlocking(): without a broker it blocks the caller (the context refresh). */
+  @Test
+  void startDoesNotBlockWhileBrokerIsUnavailable() throws Exception {
+    Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-3", unusedPort()));
+    manager.setApplicationEventPublisher(event -> { });
+    manager.afterPropertiesSet();
+    resources.add(() -> manager.getClient().toAsync().disconnect());
+    ExecutorService executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
+    resources.add(executor::shutdownNow);
+
+    Future<?> started = executor.submit(manager::start);
+
+    try {
+      started.get(3, TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+      throw new AssertionError("Mqtt3ClientManager.start() still blocked after 3 s without a broker", e);
+    }
+  }
+
+  /** 4. isRunning() == isConnected(): while reconnecting, closing the context skips stop(); reconnect goes on. */
+  @Test
+  void closingContextEndsAutomaticReconnect() throws Exception {
+    startBroker();
+    Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-4", port));
+    AnnotationConfigApplicationContext context = context(manager);
+    await().atMost(TIMEOUT).until(manager::isConnected);
+
+    broker.stop();
+    broker = null;
+    await().atMost(TIMEOUT).until(() -> !manager.isConnected());
+    context.close();
+    Thread.sleep(2000);
+
+    assertThat(manager.getClient().getState())
+        .as("client state after the application context was closed")
+        .isEqualTo(MqttClientState.DISCONNECTED);
+  }
+
+  /**
+   * 5. With cleanSession=false the broker sends queued QoS 1 messages right after CONNACK, before the adapter
+   * subscribes. The HiveMQ client drops them ("No publish flow registered"). Starting the adapter after the
+   * connection makes this deterministic; with auto-startup it is a race (18 of 25 runs lost the message).
+   */
+  @Test
+  void persistentSessionDeliversMessagesQueuedWhileOffline() throws Exception {
+    startBroker();
+    Mqtt3BlockingClient previous = Mqtt3Client.builder().identifier("repro-5")
+        .serverHost("127.0.0.1").serverPort(port).buildBlocking();
+    previous.connectWith().cleanSession(false).send();
+    previous.subscribeWith().topicFilter(TOPIC).qos(MqttQos.AT_LEAST_ONCE).send();
+    previous.disconnect();
+    publish("queued-while-offline");
+
+    Fixture fixture = fixture("repro-5", false, false);
+    await().atMost(TIMEOUT).until(fixture.adapter::isConnected);
+    Thread.sleep(500);
+    fixture.adapter.start();
+
+    assertThat(fixture.output.receive(TIMEOUT.toMillis()))
+        .as("QoS 1 message queued by the broker for the persistent session")
+        .isNotNull();
+  }
+
+  private Fixture fixture(String clientId, boolean cleanSession) {
+    return fixture(clientId, cleanSession, true);
+  }
+
+  private Fixture fixture(String clientId, boolean cleanSession, boolean autoStartup) {
+    Mqtt3ClientManager manager = new Mqtt3ClientManager(config(clientId, port));
+    manager.setMqttConnect(Mqtt3Connect.builder().cleanSession(cleanSession).build());
+    ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
+    adapter.setAutoStartup(autoStartup);
+    QueueChannel output = new QueueChannel();
+    adapter.setOutputChannel(output);
+    context(manager, adapter);
+    return new Fixture(adapter, output);
+  }
+
+  @SuppressWarnings("unchecked")
+  private AnnotationConfigApplicationContext context(Object... beans) {
+    AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+    context.register(IntegrationConfiguration.class);
+    for (int i = 0; i < beans.length; i++) {
+      Object bean = beans[i];
+      context.registerBean("bean" + i, (Class<Object>) bean.getClass(), () -> bean);
+    }
+    context.refresh();
+    resources.add(context);
+    return context;
+  }
+
+  private static Mqtt3ClientConfig config(String clientId, int port) {
+    return Mqtt3Client.builder().identifier(clientId).serverHost("127.0.0.1").serverPort(port)
+        .automaticReconnectWithDefaultConfig().build().getConfig();
+  }
+
+  private void publish(String payload) {
+    Mqtt3BlockingClient publisher = Mqtt3Client.builder().identifier("publisher-" + UUID.randomUUID())
+        .serverHost("127.0.0.1").serverPort(port).buildBlocking();
+    publisher.connect();
+    publisher.publishWith().topic(TOPIC).qos(MqttQos.AT_LEAST_ONCE)
+        .payload(payload.getBytes(StandardCharsets.UTF_8)).send();
+    publisher.disconnect();
+  }
+
+  private void startBroker() throws Exception {
+    broker = new EmbeddedActiveMQ();
+    broker.setConfiguration(new ConfigurationImpl().setPersistenceEnabled(false).setSecurityEnabled(false)
+        .setBindingsDirectory(directory.resolve("bindings").toString())
+        .setJournalDirectory(directory.resolve("journal").toString())
+        .setPagingDirectory(directory.resolve("paging").toString())
+        .setLargeMessagesDirectory(directory.resolve("large-messages").toString())
+        .addAcceptorConfiguration("mqtt", "tcp://127.0.0.1:0?protocols=MQTT"));
+    broker.start();
+    port = broker.getActiveMQServer().getRemotingService().getAcceptor("mqtt").getActualPort();
+  }
+
+  private static int unusedPort() throws Exception {
+    try (ServerSocket socket = new ServerSocket(0)) {
+      return socket.getLocalPort();
+    }
+  }
+
+  @Configuration
+  @EnableIntegration
+  static class IntegrationConfiguration {
+  }
+
+  /** Only exposes the subscription flag; no behaviour change. */
+  static final class ObservableAdapter extends Mqtt3MessageDrivenChannelAdapter {
+
+    ObservableAdapter(ClientManager<Mqtt3Client> manager, String... topics) {
+      super(manager, topics);
+    }
+
+    boolean subscribed() {
+      return isSubscribed.get();
+    }
+  }
+
+  private record Fixture(ObservableAdapter adapter, QueueChannel output) {
+
+    void awaitSubscribed() {
+      await().atMost(TIMEOUT).until(adapter::subscribed);
+    }
+  }
+}
