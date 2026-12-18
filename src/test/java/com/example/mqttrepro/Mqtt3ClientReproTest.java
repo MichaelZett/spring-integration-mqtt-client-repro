@@ -51,8 +51,9 @@ import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenCha
 
 /**
  * Each test uses the stock spring-integration-mqtt-client classes against an embedded Artemis MQTT broker
- * and asserts the behaviour we expected (and had with the Paho based module). All five fail with 7.2.0;
- * with 7.2.1 only the two client manager tests (3 and 4) still fail.
+ * and asserts the behaviour we expected (and had with the Paho based module). Tests 1 to 5 fail with 7.2.0;
+ * with 7.2.1 only the client manager tests (3, 4 and 6) still fail. Test 6 uses a client manager subclass whose
+ * start() does not call super.start(). See README.md for the results with PR #11977.
  */
 class Mqtt3ClientReproTest {
 
@@ -192,6 +193,41 @@ class Mqtt3ClientReproTest {
     assertThat(fixture.output.receive(TIMEOUT.toMillis()))
         .as("QoS 1 message queued by the broker for the persistent session")
         .isNotNull();
+  }
+
+  /** 6. Subclass whose start() connects asynchronously without super.start() (concern raised on #11977). */
+  @Test
+  void customStartWithoutSuperKeepsConnectionAndStopsOnClose() throws Exception {
+    startBroker();
+    AsyncStartManager manager = new AsyncStartManager(config("repro-6", port));
+    AnnotationConfigApplicationContext context = context(manager);
+    await().atMost(TIMEOUT).until(manager::isConnected);
+    Thread.sleep(1000);
+    assertThat(manager.getClient().getState()).as("custom start keeps the connection")
+        .isEqualTo(MqttClientState.CONNECTED);
+    assertThat(manager.isRunning()).isTrue();
+
+    broker.stop();
+    broker = null;
+    await().atMost(TIMEOUT).until(() -> !manager.isConnected());
+    context.close();
+    Thread.sleep(2000);
+
+    assertThat(manager.getClient().getState())
+        .as("client state after the application context was closed")
+        .isEqualTo(MqttClientState.DISCONNECTED);
+  }
+
+  static final class AsyncStartManager extends Mqtt3ClientManager {
+
+    AsyncStartManager(Mqtt3ClientConfig config) {
+      super(config);
+    }
+
+    @Override
+    public void start() {
+      getClient().toAsync().connect();
+    }
   }
 
   private Fixture fixture(String clientId, boolean cleanSession) {
