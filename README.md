@@ -3,7 +3,7 @@
 Minimal tests for issues we hit when migrating an MQTT 3.1.1 application from `spring-integration-mqtt` (Paho)
 to the new `spring-integration-mqtt-client` module (HiveMQ client 1.4.2, Spring Boot 4.2.0).
 
-Tests 1 to 5 and 8 use the stock `Mqtt3ClientManager` / `Mqtt3MessageDrivenChannelAdapter`, test 6 a client manager
+Tests 1 to 5, 8 and 9 use the stock `Mqtt3ClientManager` / `Mqtt3MessageDrivenChannelAdapter`, test 6 a client manager
 subclass with its own `start()`, test 7 a subclass that only appends a disconnected listener to control the timing.
 All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected
 behaviour, so a failing test shows an open issue. Reported as
@@ -25,6 +25,7 @@ mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 | 6 | `customStartWithoutSuperKeepsConnectionAndStopsOnClose` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
 | 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | fails | regression of #11977, [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) (open) |
 | 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | fails | |
+| 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | fails | |
 
 The column for #11977 was run against commit `5dd4790` (same results as with `eafd4c7`): the three client manager
 classes changed by the PR (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied
@@ -65,9 +66,15 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    `ERROR Error unsubscribing from [...]` (`MqttSessionExpiredException: Session expired as connection was closed`).
    `doStop()` sends the UNSUBSCRIBE asynchronously and the client manager, stopped right afterwards in its lower
    phase, disconnects before the UNSUBACK arrives. Nothing is lost (a clean session drops its subscriptions anyway),
-   but every regular shutdown logs an ERROR with a stack trace. With a remote broker the UNSUBACK practically always
-   arrives after the disconnect; against the embedded broker it depends on the timing of the machine (the same test
-   failed in one directory and passed in another). The test therefore delays the UNSUBACK by 500 ms with a broker
-   interceptor, which makes it fail consistently (with 7.2.0, 7.2.1 and #11977).
+   but a shutdown logs an ERROR with a stack trace. Whether the UNSUBACK is processed before the disconnect is a race
+   that depends on how fast the shutdown runs: in a warmed-up JVM (as in a long running application) the ERROR also
+   appeared against a local broker, in a freshly started one it did not, and the same test failed in one directory
+   and passed in another. The test therefore delays the UNSUBACK by 500 ms with a broker interceptor, which makes it
+   fail consistently (with 7.2.0, 7.2.1 and #11977).
+9. `restartAfterUnsubscribeFailedOnStopSubscribesAgain`: the same failed UNSUBSCRIBE as in 8, caused by
+   `context.stop()`, then `context.start()`. On the failed unsubscribe the adapter sets `isSubscribed` back to
+   `true`, although the clean session and its subscriptions ended with the connection. `doStart()` therefore does
+   not subscribe again, and the running adapter receives nothing. Without the UNSUBACK delay the same test passes,
+   because the UNSUBACK arrives before the disconnect.
 
 Expected: behaviour comparable to the Paho based adapter.

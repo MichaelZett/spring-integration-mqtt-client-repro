@@ -65,7 +65,8 @@ import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenCha
  * and asserts the behaviour we expected (and had with the Paho based module). Tests 1 to 5 fail with 7.2.0;
  * with 7.2.1 only the client manager tests (3, 4 and 6) still fail. Test 6 uses a client manager subclass whose
  * start() does not call super.start(). Test 7 (GH-11979) passes with 7.2.0 and 7.2.1 and fails with PR #11977.
- * Test 8 (ERROR log on shutdown with a clean session) fails with 7.2.0, 7.2.1 and PR #11977.
+ * Test 8 (ERROR log on shutdown with a clean session) and test 9 (no subscription after a restart following that
+ * failed UNSUBSCRIBE) fail with 7.2.0, 7.2.1 and PR #11977.
  * See README.md for the results with PR #11977.
  */
 class Mqtt3ClientReproTest {
@@ -283,23 +284,13 @@ class Mqtt3ClientReproTest {
 
   /**
    * 8. With cleanSession=true, closing the context logs an ERROR: doStop() unsubscribes asynchronously and the
-   * client manager disconnects before the UNSUBACK arrives. A broker interceptor delays the UNSUBACK by 500 ms, as
-   * network latency does with a remote broker; without it, the result depends on the timing of the machine.
+   * client manager disconnects before the UNSUBACK arrives. A broker interceptor delays the UNSUBACK by 500 ms, so
+   * it always arrives after the disconnect; without it, the result depends on the timing of the machine.
    */
   @Test
   void closingContextDoesNotLogUnsubscribeError() throws Exception {
     startBroker();
-    // Network latency: the UNSUBACK arrives after the client manager has disconnected, as with a remote broker.
-    broker.getActiveMQServer().getRemotingService().addOutgoingInterceptor((MQTTInterceptor) (packet, connection) -> {
-      if (packet.fixedHeader().messageType() == MqttMessageType.UNSUBACK) {
-        try {
-          Thread.sleep(500);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-      }
-      return true;
-    });
+    delayUnsubAck();
     Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-8", port));
     ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
     adapter.setOutputChannel(new QueueChannel());
@@ -320,6 +311,49 @@ class Mqtt3ClientReproTest {
         .extracting(ILoggingEvent::getFormattedMessage)
         .as("ERROR log while closing the context")
         .noneMatch(message -> message.startsWith("Error unsubscribing"));
+  }
+
+  /**
+   * 9. Same failed UNSUBSCRIBE as in 8, then the context is started again: the adapter keeps isSubscribed set,
+   * although the clean session and its subscriptions are gone, so it does not subscribe again and receives nothing.
+   */
+  @Test
+  void restartAfterUnsubscribeFailedOnStopSubscribesAgain() throws Exception {
+    startBroker();
+    delayUnsubAck();
+    Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-9", port));
+    ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
+    QueueChannel output = new QueueChannel();
+    adapter.setOutputChannel(output);
+    AnnotationConfigApplicationContext context = context(manager, adapter);
+    await().atMost(TIMEOUT).until(adapter::subscribed);
+
+    context.stop();
+    // The failed UNSUBSCRIBE is reported asynchronously after the disconnect.
+    Thread.sleep(1000);
+    context.start();
+    await().atMost(TIMEOUT).until(manager::isConnected);
+    // A SUBSCRIBE after the restart is acknowledged without the UNSUBACK delay.
+    Thread.sleep(1000);
+    publish("published-after-restart");
+
+    assertThat(output.receive(TIMEOUT.toMillis()))
+        .as("QoS 1 message published after the context was started again")
+        .isNotNull();
+  }
+
+  /** Delays every UNSUBACK of the broker by 500 ms, so it arrives after the client manager has disconnected. */
+  private void delayUnsubAck() {
+    broker.getActiveMQServer().getRemotingService().addOutgoingInterceptor((MQTTInterceptor) (packet, connection) -> {
+      if (packet.fixedHeader().messageType() == MqttMessageType.UNSUBACK) {
+        try {
+          Thread.sleep(500);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return true;
+    });
   }
 
   /** Appends a disconnected listener that runs after the listener of the client manager. */
