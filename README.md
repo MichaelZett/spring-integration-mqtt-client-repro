@@ -65,6 +65,9 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    `ERROR Error unsubscribing from [...]` (`MqttSessionExpiredException: Session expired as connection was closed`).
    `doStop()` sends the UNSUBSCRIBE asynchronously and the client manager, stopped right afterwards in its lower
    phase, disconnects before the UNSUBACK arrives. Nothing is lost (a clean session drops its subscriptions anyway),
-   but every regular shutdown logs an ERROR with a stack trace.
+   but every regular shutdown logs an ERROR with a stack trace. With a remote broker the UNSUBACK practically always
+   arrives after the disconnect; against the embedded broker it depends on the timing of the machine (the same test
+   failed in one directory and passed in another). The test therefore delays the UNSUBACK by 500 ms with a broker
+   interceptor, which makes it fail consistently (with 7.2.0, 7.2.1 and #11977).
 
 Expected: behaviour comparable to the Paho based adapter.

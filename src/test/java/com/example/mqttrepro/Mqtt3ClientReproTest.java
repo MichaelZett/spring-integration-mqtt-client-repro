@@ -27,6 +27,7 @@ import com.hivemq.client.mqtt.mqtt3.message.connect.Mqtt3Connect;
 import com.hivemq.client.mqtt.mqtt3.message.subscribe.Mqtt3Subscribe;
 import com.hivemq.client.mqtt.mqtt3.message.subscribe.suback.Mqtt3SubAck;
 import com.hivemq.client.mqtt.mqtt3.message.unsubscribe.Mqtt3Unsubscribe;
+import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.reactivex.Flowable;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +46,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.activemq.artemis.core.config.impl.ConfigurationImpl;
+import org.apache.activemq.artemis.core.protocol.mqtt.MQTTInterceptor;
 import org.apache.activemq.artemis.core.server.embedded.EmbeddedActiveMQ;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -281,11 +283,23 @@ class Mqtt3ClientReproTest {
 
   /**
    * 8. With cleanSession=true, closing the context logs an ERROR: doStop() unsubscribes asynchronously and the
-   * client manager disconnects before the UNSUBACK arrives.
+   * client manager disconnects before the UNSUBACK arrives. A broker interceptor delays the UNSUBACK by 500 ms, as
+   * network latency does with a remote broker; without it, the result depends on the timing of the machine.
    */
   @Test
   void closingContextDoesNotLogUnsubscribeError() throws Exception {
     startBroker();
+    // Network latency: the UNSUBACK arrives after the client manager has disconnected, as with a remote broker.
+    broker.getActiveMQServer().getRemotingService().addOutgoingInterceptor((MQTTInterceptor) (packet, connection) -> {
+      if (packet.fixedHeader().messageType() == MqttMessageType.UNSUBACK) {
+        try {
+          Thread.sleep(500);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return true;
+    });
     Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-8", port));
     ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
     adapter.setOutputChannel(new QueueChannel());
