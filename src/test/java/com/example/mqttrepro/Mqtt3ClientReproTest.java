@@ -9,6 +9,10 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.hivemq.client.mqtt.MqttClientBuilder;
 import com.hivemq.client.mqtt.MqttClientConfig;
 import com.hivemq.client.mqtt.MqttClientState;
@@ -45,6 +49,7 @@ import org.apache.activemq.artemis.core.server.embedded.EmbeddedActiveMQ;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.integration.channel.QueueChannel;
@@ -58,6 +63,7 @@ import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenCha
  * and asserts the behaviour we expected (and had with the Paho based module). Tests 1 to 5 fail with 7.2.0;
  * with 7.2.1 only the client manager tests (3, 4 and 6) still fail. Test 6 uses a client manager subclass whose
  * start() does not call super.start(). Test 7 (GH-11979) passes with 7.2.0 and 7.2.1 and fails with PR #11977.
+ * Test 8 (ERROR log on shutdown with a clean session) fails with 7.2.0, 7.2.1 and PR #11977.
  * See README.md for the results with PR #11977.
  */
 class Mqtt3ClientReproTest {
@@ -271,6 +277,35 @@ class Mqtt3ClientReproTest {
     assertThat(client.getState())
         .as("client of the client manager started right after the failed reconnect attempt")
         .isEqualTo(MqttClientState.CONNECTED);
+  }
+
+  /**
+   * 8. With cleanSession=true, closing the context logs an ERROR: doStop() unsubscribes asynchronously and the
+   * client manager disconnects before the UNSUBACK arrives.
+   */
+  @Test
+  void closingContextDoesNotLogUnsubscribeError() throws Exception {
+    startBroker();
+    Mqtt3ClientManager manager = new Mqtt3ClientManager(config("repro-8", port));
+    ObservableAdapter adapter = new ObservableAdapter(manager, TOPIC);
+    adapter.setOutputChannel(new QueueChannel());
+    AnnotationConfigApplicationContext context = context(manager, adapter);
+    await().atMost(TIMEOUT).until(adapter::subscribed);
+    ListAppender<ILoggingEvent> log = new ListAppender<>();
+    log.start();
+    Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+    root.addAppender(log);
+    resources.add(() -> root.detachAppender(log));
+
+    context.close();
+    // The failed UNSUBSCRIBE is reported asynchronously after the disconnect.
+    Thread.sleep(1000);
+
+    assertThat(log.list)
+        .filteredOn(event -> event.getLevel() == Level.ERROR)
+        .extracting(ILoggingEvent::getFormattedMessage)
+        .as("ERROR log while closing the context")
+        .noneMatch(message -> message.startsWith("Error unsubscribing"));
   }
 
   /** Appends a disconnected listener that runs after the listener of the client manager. */
