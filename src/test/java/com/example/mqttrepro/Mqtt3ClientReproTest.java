@@ -342,6 +342,72 @@ class Mqtt3ClientReproTest {
         .isNotNull();
   }
 
+  /**
+   * 10. Same window as in 7, but the broker stays down: closing the context afterwards has to return. If the manager
+   * connects the client with a blocking connect while holding its lock, stop() waits for that lock until the broker
+   * is back.
+   */
+  @Test
+  void closingContextAfterStartRightAfterFailedReconnectAttemptReturns() throws Exception {
+    startBroker();
+    AtomicBoolean hold = new AtomicBoolean();
+    CountDownLatch inWindow = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    HoldingManager manager = new HoldingManager(config("repro-10", port, Duration.ofSeconds(1)), () -> {
+      if (hold.compareAndSet(true, false)) {
+        inWindow.countDown();
+        try {
+          release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+    AnnotationConfigApplicationContext context = context(manager);
+    Mqtt3Client client = manager.getClient();
+    await().atMost(TIMEOUT).until(() -> client.getState() == MqttClientState.CONNECTED);
+
+    int brokerPort = port;
+    broker.stop();
+    broker = null;
+    await().atMost(TIMEOUT).until(() -> client.getState() == MqttClientState.DISCONNECTED_RECONNECT);
+    manager.stop();
+    hold.set(true);
+    assertThat(inWindow.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        .as("reconnect attempt that failed after stop()").isTrue();
+    ExecutorService executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
+    resources.add(executor::shutdownNow);
+    try {
+      executor.submit(manager::start).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    } finally {
+      release.countDown();
+    }
+    // The broker stays down: long enough for the manager to connect the client again.
+    Thread.sleep(2000);
+
+    Future<?> close = executor.submit(context::close);
+    try {
+      assertThat(returnsWithin(close, Duration.ofSeconds(5)))
+          .as("context.close() while the broker is down, after start() in the window of test 7")
+          .isTrue();
+    } finally {
+      if (!close.isDone()) {
+        // Releases a blocked connect, so the context can be closed.
+        startBroker(brokerPort);
+        close.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+      }
+    }
+  }
+
+  private static boolean returnsWithin(Future<?> future, Duration timeout) throws Exception {
+    try {
+      future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+      return true;
+    } catch (TimeoutException e) {
+      return false;
+    }
+  }
+
   /** Delays every UNSUBACK of the broker by 500 ms, so it arrives after the client manager has disconnected. */
   private void delayUnsubAck() {
     broker.getActiveMQServer().getRemotingService().addOutgoingInterceptor((MQTTInterceptor) (packet, connection) -> {

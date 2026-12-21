@@ -4,11 +4,12 @@ Minimal tests for issues we hit when migrating an MQTT 3.1.1 application from `s
 to the new `spring-integration-mqtt-client` module (HiveMQ client 1.4.2, Spring Boot 4.2.0).
 
 Tests 1 to 5, 8 and 9 use the stock `Mqtt3ClientManager` / `Mqtt3MessageDrivenChannelAdapter`, test 6 a client manager
-subclass with its own `start()`, test 7 a subclass that only appends a disconnected listener to control the timing.
+subclass with its own `start()`, tests 7 and 10 a subclass that only appends a disconnected listener to control the
+timing.
 All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected
 behaviour, so a failing test shows an open issue. Reported as
 [GH-11980](https://github.com/spring-projects/spring-integration/issues/11980); test 7 belongs to
-[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979), tests 8 and 9 to
+[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) and test 10 to its fix in #11977, tests 8 and 9 to
 [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037).
 
 ```
@@ -27,9 +28,11 @@ mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 | 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open), see [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) |
 | 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
 | 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
+| 10 | `closingContextAfterStartRightAfterFailedReconnectAttemptReturns` | passes | passes | fails | regression of #11977 since `1fc5bd3` |
 
 The column for #11977 was run against commit `1fc5bd3`. Earlier commits gave the same results except for test 7,
-which failed with `eafd4c7` and `5dd4790` and passes since `1fc5bd3` fixed GH-11979. The three client manager
+which failed with `eafd4c7` and `5dd4790` and passes since `1fc5bd3` fixed GH-11979, and test 10, which passes with
+`5dd4790` and fails since `1fc5bd3`. The three client manager
 classes changed by the PR (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied
 into `src/main/java` of a copy of this project, so they replace the classes of the 7.2.1 jar. In this module the PR
 changes nothing else compared to 7.2.1.
@@ -80,5 +83,14 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    `true`, although the clean session and its subscriptions ended with the connection. `doStart()` therefore does
    not subscribe again, and the running adapter receives nothing. Without the UNSUBACK delay the same test passes,
    because the UNSUBACK arrives before the disconnect.
+10. `closingContextAfterStartRightAfterFailedReconnectAttemptReturns`: the same window as in 7, but the broker stays
+    down. Since `1fc5bd3`, the manager connects the client once it is `DISCONNECTED`, from a thread of the common pool
+    and with the blocking connect of the stock `start()`, while it holds its `lock`. The connect returns only when the
+    client is connected, and `stop()` waits for the same lock before it can request the stop: `stop()`, and with it
+    `context.close()`, block until the broker is reachable again (thread dump: the pool thread in
+    `toBlocking().connect()` via `connectIfStartedWhileCancellingReconnect()`, the closing thread in
+    `Mqtt3ClientManager.stop()` parked on the `ReentrantLock`). The test closes the context 2 s after `start()` and
+    expects it to return within 5 s; afterwards it starts the broker again, so the blocked close completes. Passes
+    with 7.2.0, 7.2.1 and `5dd4790`, fails with `1fc5bd3` (3 of 3 runs each).
 
 Expected: behaviour comparable to the Paho based adapter.
