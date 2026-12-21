@@ -8,7 +8,8 @@ subclass with its own `start()`, test 7 a subclass that only appends a disconnec
 All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected
 behaviour, so a failing test shows an open issue. Reported as
 [GH-11980](https://github.com/spring-projects/spring-integration/issues/11980); test 7 belongs to
-[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979).
+[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979), tests 8 and 9 to
+[GH-12037](https://github.com/spring-projects/spring-integration/issues/12037).
 
 ```
 mvn test                                        # 7.2.1
@@ -23,11 +24,12 @@ mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 | 4 | `closingContextEndsAutomaticReconnect` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
 | 5 | `persistentSessionDeliversMessagesQueuedWhileOffline` | fails | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
 | 6 | `customStartWithoutSuperKeepsConnectionAndStopsOnClose` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
-| 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | fails | regression of #11977, [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) (open) |
-| 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | fails | |
-| 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | fails | |
+| 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open), see [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) |
+| 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
+| 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
 
-The column for #11977 was run against commit `5dd4790` (same results as with `eafd4c7`): the three client manager
+The column for #11977 was run against commit `1fc5bd3`. Earlier commits gave the same results except for test 7,
+which failed with `eafd4c7` and `5dd4790` and passes since `1fc5bd3` fixed GH-11979. The three client manager
 classes changed by the PR (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied
 into `src/main/java` of a copy of this project, so they replace the classes of the 7.2.1 jar. In this module the PR
 changes nothing else compared to 7.2.1.
@@ -60,8 +62,9 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    the manager has already cancelled the reconnect, but the client is still `CONNECTING_RECONNECT`. `start()` runs
    in this window and skips the connect, then HiveMQ sets `DISCONNECTED`, and the started manager stays
    disconnected after the broker is back. With 7.2.0 and 7.2.1 `stop()` does not cancel the reconnect, so the
-   client connects again (the cause of 4); the window only exists since #11977 cancels it. Passes and fails
-   consistently (3 of 3 runs each with 7.2.1 and #11977).
+   client connects again (the cause of 4); the window only exists since #11977 cancels it. Failed consistently with
+   `5dd4790` (3 of 3 runs); since `1fc5bd3` the manager connects the client once it is `DISCONNECTED`, and the test
+   passes consistently (3 of 3 runs each with 7.2.1 and `1fc5bd3`).
 8. `closingContextDoesNotLogUnsubscribeError`: with `cleanSession(true)`, closing the context logs
    `ERROR Error unsubscribing from [...]` (`MqttSessionExpiredException: Session expired as connection was closed`).
    `doStop()` sends the UNSUBSCRIBE asynchronously and the client manager, stopped right afterwards in its lower
@@ -70,7 +73,8 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    that depends on how fast the shutdown runs: in a warmed-up JVM (as in a long running application) the ERROR also
    appeared against a local broker, in a freshly started one it did not, and the same test failed in one directory
    and passed in another. The test therefore delays the UNSUBACK by 500 ms with a broker interceptor, which makes it
-   fail consistently (with 7.2.0, 7.2.1 and #11977).
+   fail consistently (with 7.2.0, 7.2.1 and #11977). Reported as GH-12037; with the fix of #12038 an unsubscribe
+   that fails because the session has ended counts as done and is logged at DEBUG, and tests 8 and 9 pass.
 9. `restartAfterUnsubscribeFailedOnStopSubscribesAgain`: the same failed UNSUBSCRIBE as in 8, caused by
    `context.stop()`, then `context.start()`. On the failed unsubscribe the adapter sets `isSubscribed` back to
    `true`, although the clean session and its subscriptions ended with the connection. `doStart()` therefore does
