@@ -9,6 +9,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.hivemq.client.mqtt.MqttClientBuilder;
+import com.hivemq.client.mqtt.MqttClientConfig;
 import com.hivemq.client.mqtt.MqttClientState;
 import com.hivemq.client.mqtt.MqttGlobalPublishFilter;
 import com.hivemq.client.mqtt.datatypes.MqttQos;
@@ -30,11 +32,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.activemq.artemis.core.config.impl.ConfigurationImpl;
 import org.apache.activemq.artemis.core.server.embedded.EmbeddedActiveMQ;
@@ -53,7 +57,8 @@ import org.springframework.integration.mqtt.client.inbound.Mqtt3MessageDrivenCha
  * Each test uses the stock spring-integration-mqtt-client classes against an embedded Artemis MQTT broker
  * and asserts the behaviour we expected (and had with the Paho based module). Tests 1 to 5 fail with 7.2.0;
  * with 7.2.1 only the client manager tests (3, 4 and 6) still fail. Test 6 uses a client manager subclass whose
- * start() does not call super.start(). See README.md for the results with PR #11977.
+ * start() does not call super.start(). Test 7 (GH-11979) passes with 7.2.0 and 7.2.1 and fails with PR #11977.
+ * See README.md for the results with PR #11977.
  */
 class Mqtt3ClientReproTest {
 
@@ -218,6 +223,73 @@ class Mqtt3ClientReproTest {
         .isEqualTo(MqttClientState.DISCONNECTED);
   }
 
+  /**
+   * 7. start() right after a reconnect attempt that failed after stop() (GH-11979). A listener appended after the
+   * listener of the manager holds the HiveMQ event loop after the manager has decided on the reconnect and before
+   * HiveMQ sets the new state; start() runs in that window.
+   */
+  @Test
+  void startRightAfterFailedReconnectAttemptConnects() throws Exception {
+    startBroker();
+    AtomicBoolean hold = new AtomicBoolean();
+    CountDownLatch inWindow = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    HoldingManager manager = new HoldingManager(config("repro-7", port, Duration.ofSeconds(1)), () -> {
+      if (hold.compareAndSet(true, false)) {
+        inWindow.countDown();
+        try {
+          release.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    });
+    context(manager);
+    Mqtt3Client client = manager.getClient();
+    await().atMost(TIMEOUT).until(() -> client.getState() == MqttClientState.CONNECTED);
+
+    int brokerPort = port;
+    broker.stop();
+    broker = null;
+    await().atMost(TIMEOUT).until(() -> client.getState() == MqttClientState.DISCONNECTED_RECONNECT);
+    manager.stop();
+    hold.set(true);
+    assertThat(inWindow.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
+        .as("reconnect attempt that failed after stop()").isTrue();
+    ExecutorService executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().factory());
+    resources.add(executor::shutdownNow);
+    try {
+      executor.submit(manager::start).get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    } finally {
+      release.countDown();
+    }
+
+    startBroker(brokerPort);
+    // Long enough for a pending reconnect (delay 1 s) to connect.
+    Thread.sleep(5000);
+
+    assertThat(client.getState())
+        .as("client of the client manager started right after the failed reconnect attempt")
+        .isEqualTo(MqttClientState.CONNECTED);
+  }
+
+  /** Appends a disconnected listener that runs after the listener of the client manager. */
+  static final class HoldingManager extends Mqtt3ClientManager {
+
+    private final Runnable afterManagerListener;
+
+    HoldingManager(Mqtt3ClientConfig config, Runnable afterManagerListener) {
+      super(config);
+      this.afterManagerListener = afterManagerListener;
+    }
+
+    @Override
+    protected MqttClientBuilder createBaseClientBuilder(MqttClientConfig inputConfig) {
+      return super.createBaseClientBuilder(inputConfig)
+          .addDisconnectedListener(disconnectedContext -> afterManagerListener.run());
+    }
+  }
+
   static final class AsyncStartManager extends Mqtt3ClientManager {
 
     AsyncStartManager(Mqtt3ClientConfig config) {
@@ -263,6 +335,15 @@ class Mqtt3ClientReproTest {
         .automaticReconnectWithDefaultConfig().build().getConfig();
   }
 
+  private static Mqtt3ClientConfig config(String clientId, int port, Duration reconnectDelay) {
+    return Mqtt3Client.builder().identifier(clientId).serverHost("127.0.0.1").serverPort(port)
+        .automaticReconnect()
+        .initialDelay(reconnectDelay.toMillis(), TimeUnit.MILLISECONDS)
+        .maxDelay(reconnectDelay.toMillis(), TimeUnit.MILLISECONDS)
+        .applyAutomaticReconnect()
+        .build().getConfig();
+  }
+
   private void publish(String payload) {
     Mqtt3BlockingClient publisher = Mqtt3Client.builder().identifier("publisher-" + UUID.randomUUID())
         .serverHost("127.0.0.1").serverPort(port).buildBlocking();
@@ -273,13 +354,17 @@ class Mqtt3ClientReproTest {
   }
 
   private void startBroker() throws Exception {
+    startBroker(0);
+  }
+
+  private void startBroker(int brokerPort) throws Exception {
     broker = new EmbeddedActiveMQ();
     broker.setConfiguration(new ConfigurationImpl().setPersistenceEnabled(false).setSecurityEnabled(false)
         .setBindingsDirectory(directory.resolve("bindings").toString())
         .setJournalDirectory(directory.resolve("journal").toString())
         .setPagingDirectory(directory.resolve("paging").toString())
         .setLargeMessagesDirectory(directory.resolve("large-messages").toString())
-        .addAcceptorConfiguration("mqtt", "tcp://127.0.0.1:0?protocols=MQTT"));
+        .addAcceptorConfiguration("mqtt", "tcp://127.0.0.1:" + brokerPort + "?protocols=MQTT"));
     broker.start();
     port = broker.getActiveMQServer().getRemotingService().getAcceptor("mqtt").getActualPort();
   }

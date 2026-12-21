@@ -4,8 +4,11 @@ Minimal tests for issues we hit when migrating an MQTT 3.1.1 application from `s
 to the new `spring-integration-mqtt-client` module (HiveMQ client 1.4.2, Spring Boot 4.2.0).
 
 Tests 1 to 5 use the stock `Mqtt3ClientManager` / `Mqtt3MessageDrivenChannelAdapter`, test 6 a client manager
-subclass with its own `start()`. All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected behaviour, so a failing test shows an
-open issue. Reported as [GH-11980](https://github.com/spring-projects/spring-integration/issues/11980).
+subclass with its own `start()`, test 7 a subclass that only appends a disconnected listener to control the timing.
+All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected
+behaviour, so a failing test shows an open issue. Reported as
+[GH-11980](https://github.com/spring-projects/spring-integration/issues/11980); test 7 belongs to
+[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979).
 
 ```
 mvn test                                        # 7.2.1
@@ -20,11 +23,12 @@ mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 | 4 | `closingContextEndsAutomaticReconnect` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
 | 5 | `persistentSessionDeliversMessagesQueuedWhileOffline` | fails | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
 | 6 | `customStartWithoutSuperKeepsConnectionAndStopsOnClose` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
+| 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | fails | regression of #11977, [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) (open) |
 
-The column for #11977 was run against commit `eafd4c7`: the three client manager classes changed by the PR
-(`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied into `src/main/java` of a
-copy of this project, so they replace the classes of the 7.2.1 jar. In this module the PR changes nothing else
-compared to 7.2.1.
+The column for #11977 was run against commit `5dd4790` (same results as with `eafd4c7`): the three client manager
+classes changed by the PR (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied
+into `src/main/java` of a copy of this project, so they replace the classes of the 7.2.1 jar. In this module the PR
+changes nothing else compared to 7.2.1.
 
 Details (1, 2 and 5 describe the behaviour of 7.2.0):
 
@@ -48,5 +52,13 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    the context while it is reconnecting has to end the reconnect. With 7.2.0 and 7.2.1 the client keeps
    reconnecting after the context is closed (as in 4). An earlier state of #11977 disconnected such a client right
    after every connect, because only the stock `start()` set the running flag.
+7. `startRightAfterFailedReconnectAttemptConnects`: `stop()` while the client waits for a reconnect, then
+   `start()` right after the next reconnect attempt has failed. HiveMQ runs the disconnected listeners before it
+   sets the new state, so a listener appended after the one of the manager holds the event loop at that point:
+   the manager has already cancelled the reconnect, but the client is still `CONNECTING_RECONNECT`. `start()` runs
+   in this window and skips the connect, then HiveMQ sets `DISCONNECTED`, and the started manager stays
+   disconnected after the broker is back. With 7.2.0 and 7.2.1 `stop()` does not cancel the reconnect, so the
+   client connects again (the cause of 4); the window only exists since #11977 cancels it. Passes and fails
+   consistently (3 of 3 runs each with 7.2.1 and #11977).
 
 Expected: behaviour comparable to the Paho based adapter.
