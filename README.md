@@ -9,7 +9,7 @@ timing.
 All tests run against an embedded Apache Artemis broker with the MQTT acceptor. Each test asserts the expected
 behaviour, so a failing test shows an open issue. Reported as
 [GH-11980](https://github.com/spring-projects/spring-integration/issues/11980); test 7 belongs to
-[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) and test 10 to its fix in #11977, tests 8 and 9 to
+[GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) and test 10 to an intermediate state of #11977, tests 8 and 9 to
 [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037).
 
 ```
@@ -17,25 +17,30 @@ mvn test                                        # 7.2.1
 mvn test -Dspring-integration.version=7.2.0     # 7.2.0
 ```
 
-| # | Test | 7.2.0 | 7.2.1 | 7.2.1 + [#11977](https://github.com/spring-projects/spring-integration/pull/11977) | Fixed by |
-|---|---|---|---|---|---|
-| 1 | `stopKeepsSubscriptionOfPersistentSession` | fails | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
-| 2 | `quickRestartAfterStopSubscribesAgain` | fails | passes | passes | [#11732](https://github.com/spring-projects/spring-integration/pull/11732) |
-| 3 | `startDoesNotBlockWhileBrokerIsUnavailable` | fails | fails | fails | |
-| 4 | `closingContextEndsAutomaticReconnect` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
-| 5 | `persistentSessionDeliversMessagesQueuedWhileOffline` | fails | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
-| 6 | `customStartWithoutSuperKeepsConnectionAndStopsOnClose` | fails | fails | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
-| 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open), see [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) |
-| 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
-| 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | fails | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (open), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
-| 10 | `closingContextAfterStartRightAfterFailedReconnectAttemptReturns` | passes | passes | fails | regression of #11977 since `1fc5bd3` |
+| # | Test | 7.2.0 | 7.2.1 | 7.2.1 + [#11977](https://github.com/spring-projects/spring-integration/pull/11977) | 7.2.1 + [#11977](https://github.com/spring-projects/spring-integration/pull/11977) + [#12044](https://github.com/spring-projects/spring-integration/pull/12044) | Fixed by |
+|---|---|---|---|---|---|---|
+| 1 | `stopKeepsSubscriptionOfPersistentSession` | fails | passes | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
+| 2 | `quickRestartAfterStopSubscribesAgain` | fails | passes | passes | passes | [#11732](https://github.com/spring-projects/spring-integration/pull/11732) |
+| 3 | `startDoesNotBlockWhileBrokerIsUnavailable` | fails | fails | fails | passes | [#12044](https://github.com/spring-projects/spring-integration/pull/12044) (open) |
+| 4 | `closingContextEndsAutomaticReconnect` | fails | fails | passes | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
+| 5 | `persistentSessionDeliversMessagesQueuedWhileOffline` | fails | passes | passes | passes | [GH-11856](https://github.com/spring-projects/spring-integration/issues/11856) |
+| 6 | `customStartWithoutSuperKeepsConnectionAndStopsOnClose` | fails | fails | passes | passes | [#11977](https://github.com/spring-projects/spring-integration/pull/11977) (open) |
+| 7 | `startRightAfterFailedReconnectAttemptConnects` | passes | passes | fails | fails | not fixed: known limitation documented in [#11977](https://github.com/spring-projects/spring-integration/pull/11977), see [GH-11979](https://github.com/spring-projects/spring-integration/issues/11979) |
+| 8 | `closingContextDoesNotLogUnsubscribeError` | fails | fails | passes | passes | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (merged), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
+| 9 | `restartAfterUnsubscribeFailedOnStopSubscribesAgain` | fails | fails | passes | passes | [#12038](https://github.com/spring-projects/spring-integration/pull/12038) (merged), [GH-12037](https://github.com/spring-projects/spring-integration/issues/12037) |
+| 10 | `closingContextAfterStartRightAfterFailedReconnectAttemptReturns` | passes | passes | passes | passes | regression of an intermediate state of #11977 (`1fc5bd3`), gone since `ec9e31c` |
 
-The column for #11977 was run against commit `1fc5bd3`. Earlier commits gave the same results except for test 7,
-which failed with `eafd4c7` and `5dd4790` and passes since `1fc5bd3` fixed GH-11979, and test 10, which passes with
-`5dd4790` and fails since `1fc5bd3`. The three client manager
-classes changed by the PR (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) were copied
-into `src/main/java` of a copy of this project, so they replace the classes of the 7.2.1 jar. In this module the PR
-changes nothing else compared to 7.2.1.
+The column for #11977 was run against commit `ec9e31c`, which is rebased on `main` and therefore contains #12038.
+The column for #12044 was run against commit `4716e7ec5b`, which is based on `ec9e31c`. The client manager classes
+changed by the PRs (`AbstractMqttClientManager`, `Mqtt3ClientManager`, `Mqtt5ClientManager`) and the two adapters
+changed by #12038 (`Mqtt3MessageDrivenChannelAdapter`, `Mqtt5MessageDrivenChannelAdapter`) were copied into
+`src/main/java` of a copy of this project, so they replace the classes of the 7.2.1 jar. Each column was run twice
+with the same result.
+
+Earlier commits of #11977 (without #12038, so tests 8 and 9 failed) differed in tests 7 and 10: test 7 failed with
+`eafd4c7` and `5dd4790` and passed with `1fc5bd3`, which connected the client in the background; test 10 passed with
+`5dd4790` and failed with `1fc5bd3`. `ec9e31c` removed the background connect again and documents the window of
+test 7 as a known limitation.
 
 Details (1, 2 and 5 describe the behaviour of 7.2.0):
 
@@ -46,7 +51,9 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    arrives does not subscribe again; the late UNSUBACK then clears `isSubscribed`. The adapter is running without a
    subscription.
 3. `startDoesNotBlockWhileBrokerIsUnavailable`: `Mqtt3ClientManager.start()` uses `toBlocking().connect()`. With
-   automatic reconnect and no broker it blocks the caller (the application context refresh).
+   automatic reconnect and no broker it blocks the caller (the application context refresh). #12044 connects
+   asynchronously and waits only for the result of the first connection attempt; the automatic reconnect goes on in
+   the background.
 4. `closingContextEndsAutomaticReconnect`: `isRunning()` returns `isConnected()`. While the client is
    reconnecting, closing the context skips `stop()` (and `stop()` only disconnects a connected client), so the
    client stays in `DISCONNECTED_RECONNECT`.
@@ -66,8 +73,9 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
    in this window and skips the connect, then HiveMQ sets `DISCONNECTED`, and the started manager stays
    disconnected after the broker is back. With 7.2.0 and 7.2.1 `stop()` does not cancel the reconnect, so the
    client connects again (the cause of 4); the window only exists since #11977 cancels it. Failed consistently with
-   `5dd4790` (3 of 3 runs); since `1fc5bd3` the manager connects the client once it is `DISCONNECTED`, and the test
-   passes consistently (3 of 3 runs each with 7.2.1 and `1fc5bd3`).
+   `5dd4790` (3 of 3 runs); `1fc5bd3` connected the client once it was `DISCONNECTED` and passed (3 of 3 runs), but
+   caused test 10. Since `ec9e31c` the PR no longer handles this window and documents it as a known limitation, so
+   the test fails again.
 8. `closingContextDoesNotLogUnsubscribeError`: with `cleanSession(true)`, closing the context logs
    `ERROR Error unsubscribing from [...]` (`MqttSessionExpiredException: Session expired as connection was closed`).
    `doStop()` sends the UNSUBSCRIBE asynchronously and the client manager, stopped right afterwards in its lower
@@ -91,6 +99,7 @@ Details (1, 2 and 5 describe the behaviour of 7.2.0):
     `toBlocking().connect()` via `connectIfStartedWhileCancellingReconnect()`, the closing thread in
     `Mqtt3ClientManager.stop()` parked on the `ReentrantLock`). The test closes the context 2 s after `start()` and
     expects it to return within 5 s; afterwards it starts the broker again, so the blocked close completes. Passes
-    with 7.2.0, 7.2.1 and `5dd4790`, fails with `1fc5bd3` (3 of 3 runs each).
+    with 7.2.0, 7.2.1 and `5dd4790`, fails with `1fc5bd3` (3 of 3 runs each). Passes again since `ec9e31c`, which
+    no longer connects in the background.
 
 Expected: behaviour comparable to the Paho based adapter.
